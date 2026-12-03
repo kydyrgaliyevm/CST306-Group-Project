@@ -38,9 +38,10 @@
  *   counter, so nobody can ever free a space or add a drink: deadlock.
  */
 
+#define _DEFAULT_SOURCE   /* makes usleep() available even with gcc -std=c11 */
+
 #include <pthread.h>
 #include <semaphore.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,10 +99,12 @@ static sem_t empty;                     /* counts FREE spaces on the counter; st
 static sem_t full;                      /* counts drinks WAITING for pickup;  starts at 0 */
 static pthread_mutex_t counter_mutex;   /* "one hand on the counter at a time"            */
 
-/* R3 check: how many people have a hand on the counter right now. Atomic, so the
- * count stays correct even in the NO_MUTEX demo. With the mutex it never goes above 1. */
-static atomic_int people_at_counter = 0;
-static atomic_int clash_count       = 0;    /* R3 broken: a second person reached the busy counter */
+/* R3 check: how many people have a hand on the counter right now.
+ * In the normal build these change only while holding counter_mutex, so they are safe
+ * and people_at_counter never goes above 1. In the NO_MUTEX demo they are left
+ * unprotected on purpose; the 0.05 s overlap is still long enough to catch the clash. */
+static int people_at_counter = 0;
+static int clash_count       = 0;   /* R3 broken: a second person reached the busy counter */
 
 static time_t start_time;               /* when the shop opened, for the [t= ] column */
 
@@ -140,14 +143,15 @@ static void lock_counter(void)
 #ifndef NO_MUTEX
     pthread_mutex_lock(&counter_mutex);
 #endif
-    if (atomic_fetch_add(&people_at_counter, 1) > 0)   /* someone else is already there */
-        atomic_fetch_add(&clash_count, 1);
+    if (people_at_counter > 0)          /* someone else is already there */
+        clash_count++;
+    people_at_counter++;
 }
 
 /* Hand the counter over to the next person. */
 static void unlock_counter(void)
 {
-    atomic_fetch_sub(&people_at_counter, 1);
+    people_at_counter--;
 #ifndef NO_MUTEX
     pthread_mutex_unlock(&counter_mutex);
 #endif
@@ -165,9 +169,6 @@ static void wait_for_free_space(int id, int drink)
         log_event("Barista", id, action, 0);
         sem_wait(&empty);           /* sleep until a rider frees a space */
     }
-#else
-    (void)id;                       /* demo 1: the barista never waits */
-    (void)drink;
 #endif
 }
 
@@ -181,8 +182,6 @@ static void wait_for_drink(int id)
         log_event("Rider", id, "counter EMPTY, waits for a drink", 0);
         sem_wait(&full);            /* sleep until a barista puts a drink down */
     }
-#else
-    (void)id;                       /* demo 2: the rider never waits */
 #endif
 }
 
@@ -202,7 +201,7 @@ static void place_drink_on_counter(int barista_id, int drink)
     if (occupant == EMPTY_SLOT) {
         on_counter++;                   /* normal case: a free space */
         snprintf(action, sizeof action, "puts Drink %d on counter", drink);
-    } else if (atomic_load(&people_at_counter) > 1) {
+    } else if (people_at_counter > 1) {
         /* R3 broken: another barista is using this same space right now. */
         snprintf(action, sizeof action, "!! CLASH: Drink %d lands on D%d", drink, occupant);
     } else {
@@ -236,7 +235,7 @@ static int take_drink_from_counter(int rider_id)
         on_counter--;
         drinks_delivered++;
         snprintf(action, sizeof action, "takes Drink %d", drink);
-    } else if (atomic_load(&people_at_counter) > 1) {
+    } else if (people_at_counter > 1) {
         /* R3 broken: another rider is emptying this same space right now. */
         snprintf(action, sizeof action, "!! CLASH: space already emptied");
     } else {
@@ -328,11 +327,9 @@ static void *rider(void *arg)
  * Called after pthread_join, so no thread is touching the shared data any more. */
 static int print_summary(void)
 {
-    int clashes = atomic_load(&clash_count);
-
     int r1_ok = max_on_counter <= COUNTER_SIZE && overflow_count == 0;
     int r2_ok = empty_take_count == 0;
-    int r3_ok = clashes == 0;
+    int r3_ok = clash_count == 0;
     int r4_ok = drinks_made == TOTAL_DRINKS && drinks_delivered == TOTAL_DRINKS
                 && on_counter == 0;         /* nothing left behind on the counter */
     int all_ok = r1_ok && r2_ok && r3_ok && r4_ok;
@@ -343,7 +340,7 @@ static int print_summary(void)
     printf("  Most cups on counter     : %d (limit %d)\n", max_on_counter, COUNTER_SIZE);
     printf("  Put on a full counter    : %d\n", overflow_count);
     printf("  Taken from empty counter : %d\n", empty_take_count);
-    printf("  Two people at counter    : %d\n", clashes);
+    printf("  Two people at counter    : %d\n", clash_count);
     printf("\n");
     printf("  R1 at most %d cups on counter    : %s\n", COUNTER_SIZE, r1_ok ? "kept" : "BROKEN");
     printf("  R2 never take from empty        : %s\n", r2_ok ? "kept" : "BROKEN");
@@ -365,8 +362,6 @@ int main(void)
     pthread_t rider_threads[NUM_RIDERS];
     int barista_ids[NUM_BARISTAS];      /* each thread gets its own id variable */
     int rider_ids[NUM_RIDERS];
-
-    setvbuf(stdout, NULL, _IOLBF, 0);   /* print every line as soon as it is complete */
 
     printf("%s\n", TEAM_IDS);           /* student IDs first (brief item b) */
     printf("CST306 Group Project - Bubble Tea Shop Pickup Counter\n");
