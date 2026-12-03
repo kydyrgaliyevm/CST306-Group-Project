@@ -34,7 +34,7 @@ gcc bubbletea.c -o demo2 -pthread -Wall -DNO_FULL    # no sem_wait(&full):  brea
 gcc bubbletea.c -o demo3 -pthread -Wall -DNO_MUTEX   # no counter_mutex:    breaks R3
 ```
 
-Demo 3 fails every run because both baristas use the same preparation times, so they reach the counter at the same moment, and each person keeps a hand on the counter for `HANDLING_MS`. Without the mutex the two overlap in that window, and the program counts how many people are at the counter at once.
+Demo 3 fails every run because both baristas use the same preparation times, so they reach the counter at the same moment, and each person keeps a hand on the counter for `HANDLING_US` (0.05 s). Without the mutex the two overlap in that window, and the program counts how many people are at the counter at once.
 
 ## Repository layout
 

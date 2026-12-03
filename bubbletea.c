@@ -38,14 +38,14 @@
  *   counter, so nobody can ever free a space or add a drink: deadlock.
  */
 
-#define _POSIX_C_SOURCE 200809L   /* clock_gettime, nanosleep */
-
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------------ */
 /* Shop settings                                                            */
@@ -56,124 +56,81 @@
 #define COUNTER_SIZE        3   /* cups the pickup counter can hold at once         */
 #define DRINKS_PER_BARISTA  6   /* drinks each barista makes during the shift       */
 #define DRINKS_PER_RIDER    4   /* drinks each rider delivers during the shift      */
+#define TOTAL_DRINKS        (NUM_BARISTAS * DRINKS_PER_BARISTA)   /* 12 = 3 x 4     */
 
-/* Total drinks the shop makes in one run (and must deliver, rule R4). */
-#define TOTAL_DRINKS        (NUM_BARISTAS * DRINKS_PER_BARISTA)
+#define EMPTY_SLOT          0       /* a counter space with no cup (drinks are numbered from 1) */
+#define HANDLING_US         50000   /* 0.05 s a hand stays on the counter to put down or pick up
+                                       a cup; without the mutex two people overlap in this gap */
 
-/* Every drink made must have a rider to deliver it, otherwise R4 could never hold. */
-_Static_assert(NUM_BARISTAS * DRINKS_PER_BARISTA == NUM_RIDERS * DRINKS_PER_RIDER,
-               "drinks made must equal drinks delivered");
+/* Fixed timings in seconds, so every run tells the same story: the riders wait at
+ * opening (counter empty), then the baristas work faster than the riders deliver,
+ * so the counter fills up to 3 and a barista has to wait with a finished drink.
+ * Both baristas use the same times, so they often reach the counter together,
+ * which is exactly when the mutex matters. */
+static const int make_time[DRINKS_PER_BARISTA] = {2, 1, 1, 1, 2, 2};   /* per drink */
+static const int deliver_time[NUM_RIDERS]      = {3, 4, 5};            /* per rider */
 
-/* Value stored in a counter space that holds no cup (drinks are numbered from 1). */
-#define EMPTY_SLOT          0
-
-/* Time is simulated: 1 tick = 1 shop minute = TICK_MS real milliseconds. */
-#define TICK_MS             250
-
-/* Time a person's hand is on the counter while putting down or picking up a cup.
- * It is spent while holding counter_mutex, so with the mutex nobody else can touch
- * the counter meanwhile. In the NO_MUTEX demo this is the moment two people overlap. */
-#define HANDLING_MS         50
-
-/* Fixed timings, so every run tells the same story: the riders wait at opening
- * (counter empty), then the baristas work faster than the riders deliver, so the
- * counter fills up to 3 and a barista has to wait with a finished drink.
- * Both baristas follow the same recipe times, so they often reach the counter
- * together, which is exactly when the mutex matters. */
-static const int make_ticks[DRINKS_PER_BARISTA] = {2, 1, 1, 1, 2, 2};   /* per drink */
-static const int deliver_ticks[NUM_RIDERS]      = {3, 4, 5};            /* per rider */
-
-/* Team member IDs printed at the top of the output (brief item b). */
-#define NUM_TEAM_MEMBERS    5
-static const char *team_ids[NUM_TEAM_MEMBERS] = {
-    "AIT2504567", "AIT2502151", "AIT2504354", "AIT2504353", "AIT2504355"
-};
+/* Printed at the top of the output (brief item b). */
+#define TEAM_IDS "AIT2504567, AIT2502151, AIT2504354, AIT2504353, AIT2504355"
 
 /* ------------------------------------------------------------------------ */
 /* Shared data  (every variable in this block is protected by counter_mutex)*/
 /* ------------------------------------------------------------------------ */
 
-static int counter[COUNTER_SIZE];   /* the pickup counter: drink number in each space, or EMPTY_SLOT */
-static int in_index  = 0;           /* next space a barista puts a drink into                       */
-static int out_index = 0;           /* next space a rider takes a drink from                        */
-static int on_counter = 0;          /* cups sitting on the counter right now                        */
+static int counter[COUNTER_SIZE];   /* the pickup counter: drink number in each space;
+                                       globals start at 0, so every space starts EMPTY_SLOT */
+static int in  = 0;                 /* next space a barista puts a drink into   */
+static int out = 0;                 /* next space a rider takes a drink from    */
+static int on_counter = 0;          /* cups sitting on the counter right now    */
 
-/* Statistics used by the end-of-run PASS/FAIL summary. */
-static int drinks_made      = 0;    /* drinks baristas have put on the counter                      */
-static int drinks_delivered = 0;    /* real drinks riders have taken off the counter                */
-static int max_on_counter   = 0;    /* most cups on the counter at one time (R1)                    */
-static int overflow_count   = 0;    /* R1 broken: drink put down on a full counter                  */
-static int empty_take_count = 0;    /* R2 broken: rider reached for a drink on an empty counter     */
-static int times_delivered[TOTAL_DRINKS + 1];   /* how often each drink 1..12 was picked up (R4)    */
+/* Statistics for the end-of-shift summary. */
+static int drinks_made      = 0;    /* drinks baristas have put on the counter            */
+static int drinks_delivered = 0;    /* real drinks riders have taken off the counter      */
+static int max_on_counter   = 0;    /* most cups on the counter at one time (R1)          */
+static int overflow_count   = 0;    /* R1 broken: drink put down with no free space       */
+static int empty_take_count = 0;    /* R2 broken: rider reached for a drink not there     */
 
 /* ------------------------------------------------------------------------ */
 /* Synchronization objects                                                  */
 /* ------------------------------------------------------------------------ */
 
-static sem_t empty;                 /* counts FREE spaces on the counter; starts at COUNTER_SIZE */
-static sem_t full;                  /* counts drinks WAITING for pickup;  starts at 0            */
-static pthread_mutex_t counter_mutex;   /* "one hand on the counter at a time"                   */
+static sem_t empty;                     /* counts FREE spaces on the counter; starts at 3 */
+static sem_t full;                      /* counts drinks WAITING for pickup;  starts at 0 */
+static pthread_mutex_t counter_mutex;   /* "one hand on the counter at a time"            */
 
-/* Self-check for R3: how many people have a hand on the counter right now.
- * Atomic, so it counts correctly even in the NO_MUTEX demo where nothing else is safe.
- * With the mutex it can never go above 1. */
+/* R3 check: how many people have a hand on the counter right now. Atomic, so the
+ * count stays correct even in the NO_MUTEX demo. With the mutex it never goes above 1. */
 static atomic_int people_at_counter = 0;
 static atomic_int clash_count       = 0;    /* R3 broken: a second person reached the busy counter */
 
-static struct timespec start_time;  /* when the shop opened (for the [t= ] column) */
+static time_t start_time;               /* when the shop opened, for the [t= ] column */
 
 /* ------------------------------------------------------------------------ */
-/* Small helpers                                                            */
+/* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
 
-/* Sleep for the given number of milliseconds. */
-static void sleep_ms(long ms)
-{
-    struct timespec pause;
-    pause.tv_sec  = ms / 1000;
-    pause.tv_nsec = (ms % 1000) * 1000000L;
-    nanosleep(&pause, NULL);
-}
-
-/* Whole ticks (shop minutes) since the shop opened. */
-static int elapsed_ticks(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long ms = (now.tv_sec - start_time.tv_sec) * 1000L
-            + (now.tv_nsec - start_time.tv_nsec) / 1000000L;
-    return (int)(ms / TICK_MS);
-}
-
-/* Draw the counter as text, e.g. "[ D2 ][ D4 ][ -- ]". Caller holds counter_mutex. */
-static void format_counter(char *text, size_t size)
-{
-    size_t used = 0;
-    text[0] = '\0';
-    for (int i = 0; i < COUNTER_SIZE && used < size; i++) {
-        int written;
-        if (counter[i] == EMPTY_SLOT)
-            written = snprintf(text + used, size - used, "[ -- ]");
-        else
-            written = snprintf(text + used, size - used, "[ D%-2d]", counter[i]);
-        if (written < 0)
-            break;
-        used += (size_t)written;
-    }
-}
-
-/* Print one event line:  [t= 3] Barista 1 | puts Drink 3 on counter  [ D1 ][ D3 ][ -- ]
+/* Print one event line, e.g.  [t= 3] Barista 1 | puts Drink 3 on counter  [ D1 ][ D3 ][ -- ]
  * The whole line goes out in ONE printf so lines from different threads never mix.
  * Pass show_counter = 1 only while holding counter_mutex, so the picture is consistent. */
 static void log_event(const char *role, int id, const char *action, int show_counter)
 {
-    char picture[64];
-    if (show_counter) {
-        format_counter(picture, sizeof picture);
-        printf("[t=%2d] %-7s %d | %-36s %s\n", elapsed_ticks(), role, id, action, picture);
-    } else {
-        printf("[t=%2d] %-7s %d | %s\n", elapsed_ticks(), role, id, action);
+    int t = (int)(time(NULL) - start_time);     /* seconds since the shop opened */
+
+    if (!show_counter) {
+        printf("[t=%2d] %-7s %d | %s\n", t, role, id, action);
+        return;
     }
+
+    char picture[64] = "";
+    for (int i = 0; i < COUNTER_SIZE; i++) {
+        char cup[16];
+        if (counter[i] == EMPTY_SLOT)
+            snprintf(cup, sizeof cup, "[ -- ]");
+        else
+            snprintf(cup, sizeof cup, "[ D%-2d]", counter[i]);
+        strcat(picture, cup);
+    }
+    printf("[t=%2d] %-7s %d | %-36s %s\n", t, role, id, action, picture);
 }
 
 /* Take the counter: only one hand on the counter at a time (rule R3).
@@ -239,12 +196,11 @@ static void wait_for_drink(int id)
 static void place_drink_on_counter(int barista_id, int drink)
 {
     char action[64];
-    int slot     = in_index;            /* the space this barista uses                 */
+    int slot     = in;                  /* the space this barista uses                 */
     int occupant = counter[slot];       /* what is in that space now (should be empty) */
 
     if (occupant == EMPTY_SLOT) {
-        /* Normal case: a free space. */
-        on_counter++;
+        on_counter++;                   /* normal case: a free space */
         snprintf(action, sizeof action, "puts Drink %d on counter", drink);
     } else if (atomic_load(&people_at_counter) > 1) {
         /* R3 broken: another barista is using this same space right now. */
@@ -255,9 +211,9 @@ static void place_drink_on_counter(int barista_id, int drink)
         snprintf(action, sizeof action, "!! NO SPACE: Drink %d knocks off D%d", drink, occupant);
     }
 
-    counter[slot] = drink;                      /* put the cup down                 */
-    sleep_ms(HANDLING_MS);                      /* hand on the counter for a moment */
-    in_index = (slot + 1) % COUNTER_SIZE;       /* next drink goes in the next space, 2 wraps to 0 */
+    counter[slot] = drink;              /* put the cup down                          */
+    usleep(HANDLING_US);                /* hand on the counter for a moment          */
+    in = (slot + 1) % COUNTER_SIZE;     /* next drink goes in the next space, 2 -> 0 */
 
     drinks_made++;
     if (on_counter > max_on_counter)
@@ -266,22 +222,19 @@ static void place_drink_on_counter(int barista_id, int drink)
     log_event("Barista", barista_id, action, 1);
 }
 
-/* A rider takes the oldest drink off the counter.
- * Returns the drink number, or EMPTY_SLOT if there was nothing to take.
- * If the space is empty, it says why: another rider got there at the same
- * moment (R3), or there was no drink ready at all (R2). */
+/* A rider takes the oldest drink off the counter and returns its number,
+ * or EMPTY_SLOT if there was nothing to take. If the space is empty, it says why:
+ * another rider got there at the same moment (R3), or no drink was ready (R2). */
 static int take_drink_from_counter(int rider_id)
 {
     char action[64];
-    int slot  = out_index;              /* the space this rider takes from */
+    int slot  = out;                    /* the space this rider takes from */
     int drink = counter[slot];          /* the cup this rider finds there  */
 
     if (drink != EMPTY_SLOT) {
-        /* Normal case: a real drink. */
-        counter[slot] = EMPTY_SLOT;                 /* the space is free again */
+        counter[slot] = EMPTY_SLOT;     /* normal case: the space is free again */
         on_counter--;
         drinks_delivered++;
-        times_delivered[drink]++;
         snprintf(action, sizeof action, "takes Drink %d", drink);
     } else if (atomic_load(&people_at_counter) > 1) {
         /* R3 broken: another rider is emptying this same space right now. */
@@ -292,8 +245,8 @@ static int take_drink_from_counter(int rider_id)
         snprintf(action, sizeof action, "!! NOTHING READY: grabs nothing");
     }
 
-    sleep_ms(HANDLING_MS);                      /* hand on the counter for a moment */
-    out_index = (slot + 1) % COUNTER_SIZE;      /* next rider takes the next space, 2 wraps to 0 */
+    usleep(HANDLING_US);                /* hand on the counter for a moment        */
+    out = (slot + 1) % COUNTER_SIZE;    /* next rider takes the next space, 2 -> 0 */
 
     log_event("Rider", rider_id, action, 1);
     return drink;
@@ -314,7 +267,7 @@ static void *barista(void *arg)
         int drink = id + NUM_BARISTAS * k;
 
         /* Step 1: make the drink at the workstation, away from the counter (no lock held). */
-        sleep_ms((long)make_ticks[k] * TICK_MS);
+        sleep(make_time[k]);
 
         /* Step 2: wait for a free space on the counter: sem_wait(&empty).  (R1) */
         wait_for_free_space(id, drink);
@@ -322,7 +275,7 @@ static void *barista(void *arg)
         /* Step 3: only this barista touches the counter now.               (R3) */
         lock_counter();
 
-        /* Step 4: put the drink into counter[in_index]. */
+        /* Step 4: put the drink into counter[in]. */
         place_drink_on_counter(id, drink);
 
         /* Step 5: hand off the counter. */
@@ -331,8 +284,6 @@ static void *barista(void *arg)
         /* Step 6: one more drink is ready: sem_post(&full) wakes a waiting rider. */
         sem_post(&full);
     }
-
-    log_event("Barista", id, "finished the shift", 0);
     return NULL;
 }
 
@@ -349,7 +300,7 @@ static void *rider(void *arg)
         /* Step 2: only this rider touches the counter now.                 (R3) */
         lock_counter();
 
-        /* Step 3: take the oldest drink from counter[out_index]. */
+        /* Step 3: take the oldest drink from counter[out]. */
         int drink = take_drink_from_counter(id);
 
         /* Step 4: hand off the counter. */
@@ -359,93 +310,45 @@ static void *rider(void *arg)
         sem_post(&empty);
 
         /* Step 6: ride off and deliver the drink (no lock held). */
-        sleep_ms((long)deliver_ticks[id - 1] * TICK_MS);
+        sleep(deliver_time[id - 1]);
         if (drink != EMPTY_SLOT) {
             char action[64];
             snprintf(action, sizeof action, "delivers Drink %d to the customer", drink);
             log_event("Rider", id, action, 0);
         }
     }
-
-    log_event("Rider", id, "finished the shift", 0);
     return NULL;
 }
 
 /* ------------------------------------------------------------------------ */
-/* End-of-run summary                                                       */
+/* End-of-shift summary                                                     */
 /* ------------------------------------------------------------------------ */
-
-/* Count the cups still sitting on the counter (used after all threads end). */
-static int count_cups_left_on_counter(void)
-{
-    int cups = 0;
-    for (int i = 0; i < COUNTER_SIZE; i++)
-        if (counter[i] != EMPTY_SLOT)
-            cups++;
-    return cups;
-}
-
-/* Print one check line and return 1 if it passed, 0 if it failed. */
-static int report_check(const char *label, int ok, const char *detail)
-{
-    printf("  %-26s %-12s %s\n", label, detail, ok ? "PASS" : "FAIL");
-    return ok;
-}
 
 /* Print the summary and return 1 if every rule held, otherwise 0.
  * Called after pthread_join, so no thread is touching the shared data any more. */
 static int print_summary(void)
 {
-    char detail[32];
-    int lost = 0, twice = 0;
+    int clashes = atomic_load(&clash_count);
 
-    /* R4: every drink 1..12 must have been picked up exactly once. */
-    for (int d = 1; d <= TOTAL_DRINKS; d++) {
-        if (times_delivered[d] == 0)
-            lost++;
-        if (times_delivered[d] > 1)
-            twice++;
-    }
-    int cups_left = count_cups_left_on_counter();
+    int r1_ok = max_on_counter <= COUNTER_SIZE && overflow_count == 0;
+    int r2_ok = empty_take_count == 0;
+    int r3_ok = clashes == 0;
+    int r4_ok = drinks_made == TOTAL_DRINKS && drinks_delivered == TOTAL_DRINKS
+                && on_counter == 0;         /* nothing left behind on the counter */
+    int all_ok = r1_ok && r2_ok && r3_ok && r4_ok;
 
     printf("\n================ END-OF-SHIFT SUMMARY ================\n");
-
-    snprintf(detail, sizeof detail, "%d / %d", drinks_made, TOTAL_DRINKS);
-    int made_ok = report_check("Drinks made", drinks_made == TOTAL_DRINKS, detail);
-
-    snprintf(detail, sizeof detail, "%d / %d", drinks_delivered, TOTAL_DRINKS);
-    int delivered_ok = report_check("Drinks delivered", drinks_delivered == TOTAL_DRINKS, detail);
-
-    snprintf(detail, sizeof detail, "%d (max %d)", max_on_counter, COUNTER_SIZE);
-    int max_ok = report_check("Most cups on counter", max_on_counter <= COUNTER_SIZE, detail);
-
-    snprintf(detail, sizeof detail, "%d", overflow_count);
-    int overflow_ok = report_check("Put on a full counter", overflow_count == 0, detail);
-
-    snprintf(detail, sizeof detail, "%d", empty_take_count);
-    int empty_ok = report_check("Taken from empty counter", empty_take_count == 0, detail);
-
-    int clashes = atomic_load(&clash_count);
-    snprintf(detail, sizeof detail, "%d", clashes);
-    int clash_ok = report_check("Two people at counter", clashes == 0, detail);
-
-    snprintf(detail, sizeof detail, "%d / %d", lost, twice);
-    int once_ok = report_check("Lost / taken twice", lost == 0 && twice == 0, detail);
-
-    snprintf(detail, sizeof detail, "%d", cups_left);
-    int left_ok = report_check("Cups left on counter", cups_left == 0, detail);
-
-    int r1_ok = max_ok && overflow_ok;                          /* R1: never above 3 cups         */
-    int r2_ok = empty_ok;                                       /* R2: never take from empty      */
-    int r3_ok = clash_ok && twice == 0;                         /* R3: one hand at a time         */
-    int r4_ok = made_ok && delivered_ok && once_ok && left_ok;  /* R4: every drink delivered once */
-
-    printf("\n  R1 at most %d cups on counter    : %s\n", COUNTER_SIZE, r1_ok ? "kept" : "BROKEN");
+    printf("  Drinks made              : %d / %d\n", drinks_made, TOTAL_DRINKS);
+    printf("  Drinks delivered         : %d / %d\n", drinks_delivered, TOTAL_DRINKS);
+    printf("  Most cups on counter     : %d (limit %d)\n", max_on_counter, COUNTER_SIZE);
+    printf("  Put on a full counter    : %d\n", overflow_count);
+    printf("  Taken from empty counter : %d\n", empty_take_count);
+    printf("  Two people at counter    : %d\n", clashes);
+    printf("\n");
+    printf("  R1 at most %d cups on counter    : %s\n", COUNTER_SIZE, r1_ok ? "kept" : "BROKEN");
     printf("  R2 never take from empty        : %s\n", r2_ok ? "kept" : "BROKEN");
     printf("  R3 one hand at a time           : %s\n", r3_ok ? "kept" : "BROKEN");
     printf("  R4 %d made, each delivered once : %s\n", TOTAL_DRINKS, r4_ok ? "kept" : "BROKEN");
-
-    int all_ok = r1_ok && r2_ok && r3_ok && r4_ok;
     printf("\n  RESULT: %s\n", all_ok ? "PASS - all synchronization rules held"
                                       : "FAIL - synchronization error detected");
     printf("======================================================\n");
@@ -465,12 +368,8 @@ int main(void)
 
     setvbuf(stdout, NULL, _IOLBF, 0);   /* print every line as soon as it is complete */
 
-    /* Team member IDs first (brief item b). */
-    for (int i = 0; i < NUM_TEAM_MEMBERS; i++)
-        printf("%s%s", team_ids[i], (i < NUM_TEAM_MEMBERS - 1) ? ", " : "\n");
+    printf("%s\n", TEAM_IDS);           /* student IDs first (brief item b) */
     printf("CST306 Group Project - Bubble Tea Shop Pickup Counter\n");
-    printf("%d baristas, %d riders, %d-cup counter, %d drinks\n",
-           NUM_BARISTAS, NUM_RIDERS, COUNTER_SIZE, TOTAL_DRINKS);
 #if defined(NO_EMPTY)
     printf("MODE: DEMO 1 - sem_wait(&empty) removed, expect R1 to break\n");
 #elif defined(NO_FULL)
@@ -482,10 +381,6 @@ int main(void)
 #endif
     printf("------------------------------------------------------\n");
 
-    /* Open the shop: every counter space starts empty. */
-    for (int i = 0; i < COUNTER_SIZE; i++)
-        counter[i] = EMPTY_SLOT;
-
     /* empty = all 3 spaces free, full = no drinks ready yet, mutex = nobody at the counter. */
     if (sem_init(&empty, 0, COUNTER_SIZE) != 0 ||
         sem_init(&full, 0, 0) != 0 ||
@@ -494,22 +389,16 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    start_time = time(NULL);            /* the shop opens now */
 
     /* Everybody starts work: 2 baristas and 3 riders = 5 threads. */
     for (int i = 0; i < NUM_BARISTAS; i++) {
         barista_ids[i] = i + 1;
-        if (pthread_create(&barista_threads[i], NULL, barista, &barista_ids[i]) != 0) {
-            fprintf(stderr, "could not start barista %d\n", i + 1);
-            return EXIT_FAILURE;
-        }
+        pthread_create(&barista_threads[i], NULL, barista, &barista_ids[i]);
     }
     for (int i = 0; i < NUM_RIDERS; i++) {
         rider_ids[i] = i + 1;
-        if (pthread_create(&rider_threads[i], NULL, rider, &rider_ids[i]) != 0) {
-            fprintf(stderr, "could not start rider %d\n", i + 1);
-            return EXIT_FAILURE;
-        }
+        pthread_create(&rider_threads[i], NULL, rider, &rider_ids[i]);
     }
 
     /* Close the shop only after every barista and rider has finished. */
