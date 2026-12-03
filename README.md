@@ -48,7 +48,7 @@ All 5 members implemented a full version. The final code is based on Member 3's 
 | From | What the final code takes |
 |---|---|
 | Member 3 | Overall structure and header comment; `place_drink_on_counter()` / `take_drink_from_counter()`; one `printf` per output line; per-rule summary with PASS/FAIL and exit code |
-| Member 5 | Fixed timings so every run shows riders waiting, a full counter and a waiting barista; order numbers per barista; "delivers Drink N" lines; check that every drink is delivered exactly once |
+| Member 5 | Fixed timings so every run shows riders waiting, a full counter and a waiting barista; order numbers per barista; "delivers Drink N" lines |
 | Member 1 | `lock_counter()` / `unlock_counter()` and `wait_for_free_space()` / `wait_for_drink()` helpers; handling time inside the critical section, which makes demo 3 reliable |
-| Member 4 | Mode banner for every build; error checks on semaphore, mutex and thread setup; step comments that match the flowcharts |
+| Member 4 | Mode banner for every build; error check on semaphore and mutex setup; step comments that match the flowcharts |
 | Member 2 | Check that the counter is empty at the end of the shift |
